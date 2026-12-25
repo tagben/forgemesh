@@ -616,7 +616,7 @@ class MapperOrchestrator:
 
         report = SemanticMappingReport(
             ontology_uri=self.settings.ONTOLOGY_PATH,
-            database_name="MySQL_Bronze",
+            database_name=self.db_source or "MySQL_Bronze",
             settings_used=self.settings.model_dump(),
             tables=table_mappings,
             total_pending_review=sum(

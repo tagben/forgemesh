@@ -454,3 +454,37 @@ class TestResolvePropertyLocalName:
         assert _resolve_property_local_name(
             "http://ex.org#party_id", "fallback"
         ) == "party_id"
+
+
+# ---------------------------------------------------------------------------
+# Source dialect: PostgreSQL-quoted bronze reads
+# ---------------------------------------------------------------------------
+
+class TestPostgresSourceDialect:
+    def test_pipeline_reads_postgres_dialect_bronze(self, tmp_path):
+        """The bronze SELECT quotes identifiers for PostgreSQL and runs in parallel."""
+        bronze = create_engine(f"sqlite:///{tmp_path / 'bronze.db'}")
+        with bronze.begin() as conn:
+            conn.execute(text(
+                "CREATE TABLE raw_party ("
+                "  party_id TEXT, dob TEXT, party_type INTEGER)"
+            ))
+            for row in (("P1", "1978-03-14", 1), ("P2", "14/03/1982", 1), ("P3", None, 2)):
+                conn.execute(
+                    text("INSERT INTO raw_party VALUES (:pid, :dob, :pt)"),
+                    {"pid": row[0], "dob": row[1], "pt": row[2]},
+                )
+        # SQLite accepts PostgreSQL double-quoted identifiers, so this exercises
+        # the PostgreSQL source path without a live server.
+        bronze.dialect.name = "postgresql"
+
+        silver = create_engine(f"sqlite:///{tmp_path / 'silver.db'}")
+        writer = MySQLSilverWriter(engine=silver, settings=_settings())
+        pipeline = SilverPipeline(
+            report=_confirmed_report(),
+            bronze_engine=bronze,
+            writer=writer,
+            settings=_settings(),
+        )
+        stats = pipeline.run(run_id="pg-source-test")
+        assert stats.silver_rows_written == 3

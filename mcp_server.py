@@ -81,6 +81,13 @@ if _args.model:
 if _args.max_rows is not None:
     settings.QUERY_MAX_ROWS = _args.max_rows
 
+from semantic_mapper.db.dialect import (
+    backend_name,
+    display_name,
+    identifier_quoting_rule,
+    quote_identifier,
+    read_execution_options,
+)
 from semantic_mapper.gold.builder import GoldDefinitionBuilder
 from semantic_mapper.ontology.loader import OntologyLoader
 from semantic_mapper.schema.mapping_output import MappingStatus, SemanticMappingReport
@@ -105,28 +112,28 @@ def _load_ontology_graph():
 # Built inline — the silver context builder references silver_ table names,
 # so for bronze we build a lightweight context from source table/column names.
 
-def _build_bronze_schema_context(report: SemanticMappingReport) -> str:
-    lines = ["Raw bronze tables (MySQL). Use exact table and column names shown.\n"]
+def _build_bronze_schema_context(report: SemanticMappingReport, dialect: str) -> str:
+    lines = [f"Raw bronze tables ({display_name(dialect)}). Use exact table and column names shown.\n"]
     for tm in report.tables:
         confirmed = [m for m in tm.column_mappings if m.status == MappingStatus.CONFIRMED]
         if not confirmed:
             continue
-        lines.append(f"TABLE `{tm.source_table}`")
+        lines.append(f"TABLE {quote_identifier(dialect, tm.source_table)}")
         for m in confirmed:
-            col = m.source_column.replace(" ", "_").replace("-", "_").lower()
-            lines.append(f"  `{col}`  {m.source_data_type}")
+            col = m.source_column
+            lines.append(f"  {quote_identifier(dialect, col)}  {m.source_data_type}")
         lines.append("")
     return "\n".join(lines)
 
 
 _BRONZE_SYSTEM_PROMPT = """\
-You are a SQL expert. Translate natural-language questions into MySQL SELECT queries
+You are a SQL expert. Translate natural-language questions into {dialect} SELECT queries
 against the raw bronze tables described in the SCHEMA below.
 
 RULES:
 1. Only generate SELECT statements. Never INSERT, UPDATE, DELETE, DROP, or DDL.
 2. Always add LIMIT {max_rows} unless the user explicitly asks for all rows.
-3. Use backtick-quoted identifiers.
+3. {quote_rule}
 4. Only reference tables and columns listed in the SCHEMA.
 5. If the data needed does not exist in the schema, return null SQL and explain.
 
@@ -145,14 +152,16 @@ class _BronzeQueryEngine:
 
     def __init__(self, report: SemanticMappingReport, settings: Settings) -> None:
         import sqlalchemy
-        self._db = sqlalchemy.create_engine(
-            settings.DATABASE_URL,
-            execution_options={"isolation_level": "READ UNCOMMITTED"},
-        )
+        self._dialect = backend_name(settings.DATABASE_URL)
+        exec_opts = read_execution_options(self._dialect)
+        engine_kwargs = {"execution_options": exec_opts} if exec_opts else {}
+        self._db = sqlalchemy.create_engine(settings.DATABASE_URL, **engine_kwargs)
         self._settings = settings
-        schema = _build_bronze_schema_context(report)
+        schema = _build_bronze_schema_context(report, self._dialect)
         self._system_prompt = _BRONZE_SYSTEM_PROMPT.format(
             max_rows=settings.QUERY_MAX_ROWS,
+            dialect=display_name(self._dialect),
+            quote_rule=identifier_quoting_rule(self._dialect),
             schema_context=schema,
         )
         self._schema_context = schema

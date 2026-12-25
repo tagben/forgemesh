@@ -28,6 +28,7 @@ from sqlalchemy import create_engine
 
 from semantic_mapper.config.settings import Settings
 from semantic_mapper.config.logging_config import setup_logging
+from semantic_mapper.db.dialect import backend_name, display_name, read_execution_options
 from semantic_mapper.db.inspector import MySQLInspector
 from semantic_mapper.db.models import TableProfile
 from semantic_mapper.ontology.loader import OntologyLoader
@@ -498,7 +499,7 @@ def run_map(settings: Settings) -> None:
     orchestrator = MapperOrchestrator(
         profiles, settings, graph,
         ontology_source=settings.ONTOLOGY_PATH,
-        db_source="MySQL_Bronze",
+        db_source=f"{display_name(backend_name(settings.DATABASE_URL))}_Bronze",
     )
     report = orchestrator.run()
 
@@ -646,9 +647,10 @@ def run_silver(settings: Settings) -> None:
         report = SemanticMappingReport.model_validate(json.load(f))
 
     _pool_kw = dict(pool_size=settings.PIPELINE_WORKERS + 2, max_overflow=settings.PIPELINE_WORKERS)
+    _bronze_opts = read_execution_options(backend_name(settings.DATABASE_URL))
     bronze_engine = create_engine(
         settings.DATABASE_URL,
-        execution_options={"isolation_level": "READ UNCOMMITTED"},
+        execution_options=_bronze_opts,
         **_pool_kw,
     )
     silver_engine = create_engine(settings.SILVER_DATABASE_URL, **_pool_kw)

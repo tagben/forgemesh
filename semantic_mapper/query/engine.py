@@ -79,9 +79,9 @@ Respond ONLY with valid JSON:
 # Regex to find an existing LIMIT clause (captures the numeric value)
 _LIMIT_RE = re.compile(r"\bLIMIT\s+(\d+)\b", re.IGNORECASE)
 
-# Regex to extract table names after FROM / JOIN keywords
+# Regex to extract table names after FROM / JOIN keywords (MySQL/SQLite/PG quoting)
 _TABLE_RE = re.compile(
-    r"\b(?:FROM|JOIN)\s+`?(\w+)`?",
+    r"\b(?:FROM|JOIN)\s+[`\"]?(\w+)[`\"]?",
     re.IGNORECASE,
 )
 

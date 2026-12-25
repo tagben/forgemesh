@@ -12,6 +12,7 @@ from typing import List, Optional, Tuple
 from sqlalchemy import Engine, text
 
 from semantic_mapper.config.settings import Settings
+from semantic_mapper.db.dialect import quote_identifier, read_execution_options
 from semantic_mapper.schema.mapping_output import MappingStatus, SemanticMappingReport
 from semantic_mapper.silver.models import (
     PropertyKind,
@@ -103,7 +104,7 @@ class SilverPipeline:
         if isinstance(self._writer, MySQLSilverWriter):
             self._writer._set_run_context(run_id, "")
 
-        # 3. Process tables — parallel for MySQL, serial for SQLite
+        # 3. Process tables — parallel for server databases, serial for SQLite
         # (SQLite in-memory creates a fresh DB per connection, so threads can't share data)
         is_sqlite = self._bronze_engine.dialect.name == "sqlite"
         if is_sqlite:
@@ -172,13 +173,17 @@ class SilverPipeline:
         silver_buffer: List[SilverRow] = []
         quarantine_records: List[QuarantineRecord] = []
 
+        bronze_dialect = self._bronze_engine.dialect.name
+        qtable = quote_identifier(bronze_dialect, source_table)
+        conn_opts = read_execution_options(bronze_dialect)
+
         while True:
             with self._bronze_engine.connect().execution_options(
-                isolation_level="READ UNCOMMITTED"
+                **conn_opts
             ) as conn:
                 rows = conn.execute(
                     text(
-                        f"SELECT * FROM `{source_table}` "
+                        f"SELECT * FROM {qtable} "
                         f"LIMIT {batch_size} OFFSET {offset}"
                     )
                 ).mappings().fetchall()
