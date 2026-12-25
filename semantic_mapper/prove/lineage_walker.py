@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from semantic_mapper.db.dialect import quote_identifier
 from semantic_mapper.rdf.uri_factory import hash_identifier
 
 logger = logging.getLogger(__name__)
@@ -314,9 +315,7 @@ class LineageWalker:
     @staticmethod
     def _q(name: str, dialect: str) -> str:
         """Quote an identifier for the given dialect."""
-        if dialect == "mysql":
-            return f"`{name}`"
-        return f'"{name}"'
+        return quote_identifier(dialect, name)
 
     def _fetch_by_column(
         self,

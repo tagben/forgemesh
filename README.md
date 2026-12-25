@@ -2,7 +2,7 @@
 
 A Python pipeline that automatically maps relational "bronze" tables to an OWL ontology and materialises the result through silver, gold, and RDF layers — producing a semantically-enriched knowledge graph, a structured audit trail, and a natural-language query interface over any relational schema.
 
-Designed to work against any MySQL database and any OWL file, with no dataset-specific configuration in code.
+Designed to work against any MySQL or PostgreSQL source database and any OWL file, with no dataset-specific configuration in code.
 
 **Launch write-up:** [I've open-sourced ForgeMesh](https://humous.substack.com/p/ive-open-sourced-forgemesh-plain): what it does, why it was built, and what isn't finished yet.
 
@@ -20,7 +20,7 @@ Known gaps:
 - **Answer-to-source drill-down.** Every answer gets a receipt (interpretation, query, sources, evidence, caveats), and for most answers it traces a sample of the rows behind the result back through gold and silver to the source rows. It doesn't yet open the rows behind a single figure in a grouped result ([#3](https://github.com/tagben/forgemesh/issues/3)), and queries using HAVING or subqueries stop at the graph ([#2](https://github.com/tagben/forgemesh/issues/2)).
 - **LLM-written queries can be wrong.** The pipeline is validated; the query an LLM writes for a question it hasn't seen before is not. Check the query and the receipt. Known faulty query shapes are fixed automatically, and any rewrite is recorded in the receipt.
 - **Gold SQL mode is weaker than graph mode.** Some joins between gold tables aren't possible yet, because a source table's primary key isn't always carried into gold.
-- **MySQL is the only source database.**
+- **PostgreSQL is only a source database.** Bronze/source tables can be PostgreSQL, but silver and gold target storage still requires MySQL.
 
 **Maintenance.** I'm not actively developing ForgeMesh, so please don't expect reported issues to be fixed. Pull requests are welcome and I'll review them. The [open issues](https://github.com/tagben/forgemesh/issues) are a good place to start.
 
@@ -28,7 +28,7 @@ Known gaps:
 
 ## What it does
 
-Given a MySQL database and an OWL ontology, the pipeline:
+Given a relational database (MySQL or PostgreSQL as the source) and an OWL ontology, the pipeline:
 
 1. **Inspects** every table — profiling column types, null rates, cardinality, value patterns, and data quality flags.
 2. **Maps** every column to the best matching ontology property using a 3-tier confidence pipeline (corrections → local heuristics → LLM).
@@ -115,6 +115,25 @@ ontology_named_graph_uri: http://mesh.local/graph/synthea/ontology
 ```
 
 Invoke with `--project <name>`. The project YAML overrides the corresponding `.env` values for all database connections, ontology path, and graph URIs — no manual env switching needed.
+
+### PostgreSQL as a source database
+
+The bronze (source) database can be PostgreSQL as well as MySQL. Install the
+PostgreSQL driver extra once, then point `bronze_database_url` at your database:
+
+```bash
+pip install -e ".[postgres]"     # psycopg2-binary
+```
+
+```yaml
+bronze_database_url: postgresql+psycopg2://user:password@localhost:5432/bronze_mydb
+# silver_database_url / gold_database_url stay on MySQL
+```
+
+The inspector, bronze reads in the silver phase, lineage lookups, and
+NL→SQL bronze query modes detect the source dialect and use PostgreSQL
+identifier quoting and statistics expressions. Unit tests stay on in-memory
+SQLite, so no PostgreSQL server is needed for the test suite.
 
 ---
 
@@ -329,7 +348,8 @@ semantic_mapper/
 │   ├── exceptions.py            — domain exception hierarchy
 │   └── constants.py             — shared enums and string constants
 ├── db/
-│   ├── inspector.py             — read-only SQLAlchemy introspection of MySQL tables
+│   ├── inspector.py             — read-only SQLAlchemy introspection of source tables (MySQL/PostgreSQL)
+│   ├── dialect.py               — dialect-aware identifier quoting and isolation helpers
 │   ├── models.py                — TableProfile, ColumnProfile (Pydantic)
 │   ├── corrections_store.py     — SQLite learning loop (PatternLookup, CorrectionsStore)
 │   └── run_store.py             — pipeline run history
@@ -437,7 +457,7 @@ All variables can be set in a `.env` file or overridden by a project YAML. See `
 
 | Variable | Default | Description |
 |---|---|---|
-| `DATABASE_URL` | — | Bronze MySQL connection string |
+| `DATABASE_URL` | — | Bronze source connection string (MySQL or PostgreSQL) |
 | `ONTOLOGY_PATH` | — | Path to OWL file |
 | `LLM_API_KEY` | — | API key (required for Tier 3 and NL query; any non-empty string for a local backend). Legacy alias: `OPENAI_API_KEY`. |
 | `LLM_BASE_URL` | — | OpenAI-compatible endpoint override. Unset = cloud OpenAI; set to `http://localhost:11434/v1` to run fully local via Ollama. See [Running fully local](#running-fully-local-air-gapped). Legacy alias: `OPENAI_BASE_URL`. |
@@ -570,7 +590,8 @@ All unit tests use SQLite in-memory — no Docker required for the test suite.
 | `rdflib` | OWL/RDF parsing and in-memory triplestore |
 | `owlready2` | Manchester Syntax parsing in iterative generator |
 | `requests` | HTTP POST to Fuseki |
-| `sqlalchemy` + `pymysql` | MySQL introspection and writes |
+| `sqlalchemy` + `pymysql` | MySQL introspection and target writes |
+| `psycopg2-binary` (optional extra `postgres`) | PostgreSQL source connections |
 | `pydantic` + `pydantic-settings` | Data models and settings |
 | `sentence-transformers` | Semantic similarity (MiniLM) — Tier 2 + iterative embedding index |
 | `rapidfuzz` | Fuzzy string matching |

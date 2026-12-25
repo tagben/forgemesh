@@ -1,9 +1,16 @@
 # Copyright (c) 2026 Ben Tagger
 # SPDX-License-Identifier: Apache-2.0
+import datetime as _dt
 import re
 import logging
 from typing import Any, Dict, List, Optional, Set
 from sqlalchemy import create_engine, inspect, text, engine
+from semantic_mapper.db.dialect import (
+    backend_name,
+    cast_as_text,
+    quote_identifier,
+    read_execution_options,
+)
 from semantic_mapper.db.models import TableProfile, ColumnProfile, DataQualityWarning
 from semantic_mapper.config.settings import Settings
 
@@ -445,10 +452,13 @@ class MySQLInspector:
 
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.engine = create_engine(
-            settings.DATABASE_URL,
-            execution_options={"isolation_level": "READ UNCOMMITTED"}
-        )
+        exec_opts = read_execution_options(backend_name(settings.DATABASE_URL))
+        engine_kwargs = {"execution_options": exec_opts} if exec_opts else {}
+        self.engine = create_engine(settings.DATABASE_URL, **engine_kwargs)
+
+    def _quote(self, name: str) -> str:
+        """Quote an identifier for the source dialect (backticks on MySQL, double quotes elsewhere)."""
+        return quote_identifier(self.engine.dialect.name, name)
 
     def profile_all(self) -> List[TableProfile]:
         inspector = inspect(self.engine)
@@ -591,13 +601,16 @@ class MySQLInspector:
         ``target_col``.  Samples up to ``_FK_OVERLAP_SAMPLE`` distinct source values.
         Returns 0.0 on error or empty sample.
         """
-        q = '"' if self.engine.dialect.name == "sqlite" else "`"
+        qs_col = self._quote(source_col)
+        qs_tbl = self._quote(source_table)
+        qt_col = self._quote(target_col)
+        qt_tbl = self._quote(target_table)
         try:
             with self.engine.connect() as conn:
                 sample_sql = text(
                     f"SELECT COUNT(*) FROM ("
-                    f"  SELECT DISTINCT {q}{source_col}{q} AS val FROM {q}{source_table}{q}"
-                    f"  WHERE {q}{source_col}{q} IS NOT NULL LIMIT {_FK_OVERLAP_SAMPLE}"
+                    f"  SELECT DISTINCT {qs_col} AS val FROM {qs_tbl}"
+                    f"  WHERE {qs_col} IS NOT NULL LIMIT {_FK_OVERLAP_SAMPLE}"
                     f") AS _sample"
                 )
                 sample_n = conn.execute(sample_sql).scalar() or 0
@@ -605,10 +618,10 @@ class MySQLInspector:
                     return 0.0
                 overlap_sql = text(
                     f"SELECT COUNT(*) FROM ("
-                    f"  SELECT DISTINCT {q}{source_col}{q} AS val FROM {q}{source_table}{q}"
-                    f"  WHERE {q}{source_col}{q} IS NOT NULL LIMIT {_FK_OVERLAP_SAMPLE}"
+                    f"  SELECT DISTINCT {qs_col} AS val FROM {qs_tbl}"
+                    f"  WHERE {qs_col} IS NOT NULL LIMIT {_FK_OVERLAP_SAMPLE}"
                     f") AS _sample WHERE _sample.val IN ("
-                    f"  SELECT {q}{target_col}{q} FROM {q}{target_table}{q}"
+                    f"  SELECT {qt_col} FROM {qt_tbl}"
                     f")"
                 )
                 overlap_n = conn.execute(overlap_sql).scalar() or 0
@@ -634,9 +647,10 @@ class MySQLInspector:
         candidate table's PK column.  Returns the candidate with the
         highest overlap that meets _FK_OVERLAP_THRESHOLD, or None.
         """
-        q = '"' if self.engine.dialect.name == "sqlite" else "`"
         best_table: Optional[str] = None
         best_score = 0.0
+        qs_col = self._quote(source_col)
+        qs_tbl = self._quote(source_table)
 
         for candidate_table in candidates:
             cand_profile = next(
@@ -654,11 +668,13 @@ class MySQLInspector:
                     # Count how many sampled source values appear in the target PK.
                     # The outer SELECT gives the actual sample size (may be < _FK_OVERLAP_SAMPLE
                     # when the source column has few distinct values).
+                    qcand_pk = self._quote(pk_cols[0])
+                    qcand_tbl = self._quote(candidate_table)
                     sample_sql = text(
                         f"SELECT COUNT(*) FROM ("
-                        f"  SELECT DISTINCT {q}{source_col}{q} AS val"
-                        f"  FROM {q}{source_table}{q}"
-                        f"  WHERE {q}{source_col}{q} IS NOT NULL"
+                        f"  SELECT DISTINCT {qs_col} AS val"
+                        f"  FROM {qs_tbl}"
+                        f"  WHERE {qs_col} IS NOT NULL"
                         f"  LIMIT {_FK_OVERLAP_SAMPLE}"
                         f") AS _sample"
                     )
@@ -668,13 +684,13 @@ class MySQLInspector:
 
                     overlap_sql = text(
                         f"SELECT COUNT(*) FROM ("
-                        f"  SELECT DISTINCT {q}{source_col}{q} AS val"
-                        f"  FROM {q}{source_table}{q}"
-                        f"  WHERE {q}{source_col}{q} IS NOT NULL"
+                        f"  SELECT DISTINCT {qs_col} AS val"
+                        f"  FROM {qs_tbl}"
+                        f"  WHERE {qs_col} IS NOT NULL"
                         f"  LIMIT {_FK_OVERLAP_SAMPLE}"
                         f") AS _sample"
                         f" WHERE _sample.val IN ("
-                        f"  SELECT {q}{target_pk}{q} FROM {q}{candidate_table}{q}"
+                        f"  SELECT {qcand_pk} FROM {qcand_tbl}"
                         f")"
                     )
                     overlap_n = conn.execute(overlap_sql).scalar() or 0
@@ -703,8 +719,9 @@ class MySQLInspector:
         return None
 
     def _profile_table(self, table_name: str, ins: engine.Inspector) -> TableProfile:
+        qtable = self._quote(table_name)
         with self.engine.connect() as conn:
-            row_count = conn.execute(text(f"SELECT COUNT(*) FROM `{table_name}`")).scalar() or 0
+            row_count = conn.execute(text(f"SELECT COUNT(*) FROM {qtable}")).scalar() or 0
             columns_meta = ins.get_columns(table_name)
             pk_cols = ins.get_pk_constraint(table_name).get("constrained_columns", [])
             fks = ins.get_foreign_keys(table_name)
@@ -720,14 +737,25 @@ class MySQLInspector:
 
     def _profile_column(self, table_name, col_meta, pk_cols, conn, total_rows) -> ColumnProfile:
         name = col_meta['name']
-        sample = [r[0] for r in conn.execute(text(f"SELECT `{name}` FROM `{table_name}` WHERE `{name}` IS NOT NULL LIMIT {self.settings.SAMPLE_SIZE}")).fetchall()]
+        inferred_type = str(col_meta['type'])
+        qname = self._quote(name)
+        qtable = self._quote(table_name)
+        # PostgreSQL's json type has no equality operator, so COUNT(DISTINCT) and
+        # GROUP BY fail on it. Profile JSON columns through their text form (the
+        # same representation MySQL and SQLite drivers return).
+        col_expr = (
+            cast_as_text(self.engine.dialect.name, qname)
+            if "JSON" in inferred_type.upper()
+            else qname
+        )
+        sample = [r[0] for r in conn.execute(text(f"SELECT {col_expr} FROM {qtable} WHERE {qname} IS NOT NULL LIMIT {self.settings.SAMPLE_SIZE}")).fetchall()]
 
-        null_count = conn.execute(text(f"SELECT COUNT(*) FROM `{table_name}` WHERE `{name}` IS NULL")).scalar() or 0
+        null_count = conn.execute(text(f"SELECT COUNT(*) FROM {qtable} WHERE {qname} IS NULL")).scalar() or 0
         null_rate = null_count / total_rows if total_rows > 0 else 0
 
         # True cardinality from DB (sample-based len(set()) misses values absent from sample)
         distinct_count = conn.execute(
-            text(f"SELECT COUNT(DISTINCT `{name}`) FROM `{table_name}`")
+            text(f"SELECT COUNT(DISTINCT {col_expr}) FROM {qtable}")
         ).scalar() or 0
 
         # Full value distribution for low-cardinality columns (issue #44)
@@ -735,9 +763,9 @@ class MySQLInspector:
         top_values = []
         if _is_low_cardinality(name, distinct_count, total_rows, name in pk_cols, self.settings):
             rows = conn.execute(text(
-                f"SELECT `{name}`, COUNT(*) as cnt "
-                f"FROM `{table_name}` WHERE `{name}` IS NOT NULL "
-                f"GROUP BY `{name}` ORDER BY cnt DESC"
+                f"SELECT {col_expr}, COUNT(*) as cnt "
+                f"FROM {qtable} WHERE {qname} IS NOT NULL "
+                f"GROUP BY {col_expr} ORDER BY cnt DESC"
             )).fetchall()
             top_values = [{"value": r[0], "count": r[1]} for r in rows]
 
@@ -754,15 +782,15 @@ class MySQLInspector:
         if not is_pk and 2 <= distinct_count:
             distinct_sample = [
                 r[0] for r in conn.execute(text(
-                    f"SELECT DISTINCT `{name}` FROM `{table_name}` "
-                    f"WHERE `{name}` IS NOT NULL LIMIT {_FK_OVERLAP_SAMPLE}"
+                    f"SELECT DISTINCT {col_expr} FROM {qtable} "
+                    f"WHERE {qname} IS NOT NULL LIMIT {_FK_OVERLAP_SAMPLE}"
                 )).fetchall()
             ]
 
         # Format detection
         formats = self._detect_formats(sample)
         profile = ColumnProfile(
-            name=name, inferred_type=str(col_meta['type']), is_nullable=col_meta['nullable'],
+            name=name, inferred_type=inferred_type, is_nullable=col_meta['nullable'],
             is_primary_key=is_pk, null_rate=null_rate,
             distinct_count=distinct_count, sample_data=sample[:5],
             distinct_sample=distinct_sample,
@@ -779,6 +807,14 @@ class MySQLInspector:
     def _detect_formats(self, samples: List[Any]) -> List[str]:
         detected = set()
         for val in samples:
+            # Native DATE/TIMESTAMP columns come back as Python date/datetime
+            # objects from drivers (PostgreSQL, MySQL) rather than strings.
+            if isinstance(val, _dt.datetime):
+                detected.add("YYYY-MM-DD HH:MM:SS" if val.tzinfo is None else "ISO8601-TZ")
+                continue
+            if isinstance(val, _dt.date):
+                detected.add("YYYY-MM-DD")
+                continue
             if not isinstance(val, str): continue
             for pattern, label in self.DATE_PATTERNS.items():
                 if re.match(pattern, val): detected.add(label)

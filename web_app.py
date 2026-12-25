@@ -53,6 +53,12 @@ from pydantic import BaseModel
 from semantic_mapper.config.logging_config import setup_logging
 from semantic_mapper.config.settings import Settings
 from semantic_mapper.db.corrections_store import CorrectionsStore
+from semantic_mapper.db.dialect import (
+    backend_name,
+    display_name,
+    identifier_quoting_rule,
+    quote_identifier,
+)
 from semantic_mapper.gold.builder import GoldDefinitionBuilder, refine_id_columns
 from semantic_mapper.rdf.query.engine import SparqlQueryEngine
 from semantic_mapper.schema.mapping_output import (
@@ -347,16 +353,28 @@ def _current_db_name() -> str:
     """Return the active database name (user-selected or from DATABASE_URL)."""
     if _active_database:
         return _active_database
-    url = settings.DATABASE_URL
-    return url.rstrip("/").rsplit("/", 1)[-1]
+    from sqlalchemy.engine import make_url
+    try:
+        return make_url(settings.DATABASE_URL).database or ""
+    except Exception:
+        url = settings.DATABASE_URL
+        return url.rstrip("/").rsplit("/", 1)[-1]
 
 
 def _override_db_url(db_name: str) -> str:
     """Return DATABASE_URL with the database component replaced by db_name."""
-    url = settings.DATABASE_URL
-    # Everything up to (but not including) the last path segment
-    base = url.rstrip("/").rsplit("/", 1)[0]
-    return f"{base}/{db_name}"
+    from sqlalchemy.engine import make_url
+    try:
+        # Parse via SQLAlchemy so driver query options (e.g. PostgreSQL
+        # ?sslmode=...) and credentials survive the swap.
+        return make_url(settings.DATABASE_URL).set(database=db_name).render_as_string(
+            hide_password=False
+        )
+    except Exception:
+        url = settings.DATABASE_URL
+        # Everything up to (but not including) the last path segment
+        base = url.rstrip("/").rsplit("/", 1)[0]
+        return f"{base}/{db_name}"
 
 
 def _find_env_file_for_database(db_name: str) -> Optional[str]:
@@ -379,16 +397,33 @@ def _find_env_file_for_database(db_name: str) -> Optional[str]:
 
 
 def _list_available_databases() -> List[str]:
-    """Connect to the MySQL server and return user-accessible database names."""
+    """Connect to the source server and return user-accessible database names."""
     _SYSTEM_DBS = {"information_schema", "mysql", "performance_schema", "sys"}
     try:
         from sqlalchemy import create_engine, text
-        # Connect to information_schema to list all schemas without specifying a target db
+        if backend_name(settings.DATABASE_URL) in ("postgresql", "postgres"):
+            engine = create_engine(
+                settings.DATABASE_URL, connect_args={"connect_timeout": 5}
+            )
+            try:
+                with engine.connect() as conn:
+                    rows = conn.execute(
+                        text(
+                            "SELECT datname FROM pg_database "
+                            "WHERE datistemplate = false ORDER BY datname"
+                        )
+                    ).fetchall()
+            finally:
+                engine.dispose()
+            return [row[0] for row in rows if row[0] != "postgres"]
+        # MySQL/MariaDB: connect to information_schema to list schemas without a target db
         server_url = _override_db_url("information_schema")
         engine = create_engine(server_url, connect_args={"connect_timeout": 5})
-        with engine.connect() as conn:
-            rows = conn.execute(text("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME")).fetchall()
-        engine.dispose()
+        try:
+            with engine.connect() as conn:
+                rows = conn.execute(text("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME")).fetchall()
+        finally:
+            engine.dispose()
         return [row[0] for row in rows if row[0].lower() not in _SYSTEM_DBS]
     except Exception as exc:
         logging.warning("Could not list databases: %s", exc)
@@ -672,13 +707,13 @@ _mapping_report_path = Path(settings.QUERY_MAPPING_REPORT_PATH)
 _sql_engine_cache: Dict[str, Any] = {}  # layer → SemanticQueryEngine instance
 
 _BRONZE_SYSTEM_PROMPT = """\
-You are a SQL expert querying raw (bronze) source MySQL tables.
-Translate the natural language question into a MySQL SELECT statement.
+You are a SQL expert querying raw (bronze) source {dialect} tables.
+Translate the natural language question into a {dialect} SELECT statement.
 
 RULES:
 1. Only generate SELECT statements. Never INSERT, UPDATE, DELETE, DROP, or DDL.
 2. Always add LIMIT {max_rows} unless the user explicitly asks for all rows.
-3. Use backtick-quoted identifiers: `table`.`column`.
+3. {quote_rule} For qualified references quote table and column separately.
 4. Only use tables and columns listed in the SCHEMA below. Never invent names.
 5. Prefer COUNT, AVG, GROUP BY, ORDER BY where meaningful.
 
@@ -690,7 +725,7 @@ Respond ONLY with valid JSON:
 """
 
 
-def _build_bronze_context() -> str:
+def _build_bronze_context(dialect: str = "mysql") -> str:
     """Derive a schema description of bronze (raw) tables from the mapping report."""
     from collections import defaultdict
     tables: Dict[str, list] = defaultdict(list)
@@ -704,9 +739,9 @@ def _build_bronze_context() -> str:
         return "(No tables found in mapping report)"
     lines: List[str] = []
     for tbl_name in sorted(tables):
-        lines.append(f"Table: `{tbl_name}`")
+        lines.append(f"Table: {quote_identifier(dialect, tbl_name)}")
         for col_name, col_type in tables[tbl_name]:
-            lines.append(f"  `{col_name}` {col_type}")
+            lines.append(f"  {quote_identifier(dialect, col_name)} {col_type}")
         lines.append("")
     return "\n".join(lines)
 
@@ -730,12 +765,15 @@ def _get_sql_engine(layer: str):
         eng = _SemanticQueryEngine(report, db_engine, settings)
     else:  # bronze — raw source tables; build a bespoke context from the report
         db_url = _override_db_url(_active_database) if _active_database else settings.DATABASE_URL
+        bronze_dialect = backend_name(db_url)
         db_engine = _sa_create_engine(db_url)
         eng = _SemanticQueryEngine(report, db_engine, settings)
-        bronze_ctx = _build_bronze_context()
+        bronze_ctx = _build_bronze_context(bronze_dialect)
         eng._schema_context = bronze_ctx
         eng._system_prompt = _BRONZE_SYSTEM_PROMPT.format(
             max_rows=settings.QUERY_MAX_ROWS,
+            dialect=display_name(bronze_dialect),
+            quote_rule=identifier_quoting_rule(bronze_dialect),
             schema_context=bronze_ctx,
         )
 
@@ -2358,7 +2396,7 @@ def _masked_db_url(db_name: str = "") -> str:
 
 @app.get("/api/datasources")
 def api_datasources() -> Dict[str, Any]:
-    """List accessible MySQL databases and return the currently active one."""
+    """List accessible source databases and return the currently active one."""
     databases = _list_available_databases()
     active = _current_db_name()
     # Ensure the active db appears in the list even if listing failed
